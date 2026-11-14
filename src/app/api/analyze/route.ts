@@ -12,8 +12,19 @@ const fetchWithTimeout = async (url: string, options = {}, timeoutMs = 4000) => 
       signal: controller.signal,
       headers: {
         "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+        "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+        "Sec-Ch-Ua-Mobile": "?0",
+        "Sec-Ch-Ua-Platform": '"macOS"',
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
         ...((options as any).headers || {}),
       },
     });
@@ -28,11 +39,7 @@ const fetchWithTimeout = async (url: string, options = {}, timeoutMs = 4000) => 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { url, apiKey: clientApiKey } = body;
-
-    if (!url) {
-      return NextResponse.json({ error: "URL is required" }, { status: 400 });
-    }
+    const { url, apiKey: clientApiKey, htmlContent } = body;
 
     // Determine the API Key to use (client-provided or server environment variable)
     const apiKey = clientApiKey || process.env.GEMINI_API_KEY;
@@ -43,31 +50,50 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Clean and validate URL
-    let targetUrl: URL;
-    try {
-      targetUrl = new URL(url.startsWith("http") ? url : `https://${url}`);
-    } catch (e) {
-      return NextResponse.json({ error: "Invalid URL format" }, { status: 400 });
-    }
-
-    // Step 1: Fetch HTML content
     let htmlText = "";
-    try {
-      const pageRes = await fetchWithTimeout(targetUrl.toString(), {}, 7000);
-      if (!pageRes.ok) {
+    let targetUrl: URL | null = null;
+
+    if (htmlContent) {
+      htmlText = htmlContent;
+      if (url) {
+        try {
+          targetUrl = new URL(url.startsWith("http") ? url : `https://${url}`);
+        } catch (_) {}
+      }
+    } else {
+      if (!url) {
+        return NextResponse.json({ error: "URL or HTML content is required" }, { status: 400 });
+      }
+
+      try {
+        targetUrl = new URL(url.startsWith("http") ? url : `https://${url}`);
+      } catch (e) {
+        return NextResponse.json({ error: "Invalid URL format" }, { status: 400 });
+      }
+
+      // Step 1: Fetch HTML content
+      try {
+        const pageRes = await fetchWithTimeout(targetUrl.toString(), {}, 7000);
+        if (!pageRes.ok) {
+          return NextResponse.json(
+            { 
+              error: `Failed to fetch website (HTTP ${pageRes.status}). This site may be protected by Cloudflare or bot prevention. Try copying the page HTML using 'View Source' and pasting it in the Paste HTML tab!`,
+              isBotBlocked: true 
+            },
+            { status: 400 }
+          );
+        }
+        htmlText = await pageRes.text();
+      } catch (err: any) {
+        console.error("Fetch HTML Error:", err);
         return NextResponse.json(
-          { error: `Failed to fetch website. Status: ${pageRes.status}` },
+          { 
+            error: `Could not connect to ${targetUrl.toString()} (${err.message}). This site may be blocking crawlers. Try copying the page HTML using 'View Source' and pasting it in the Paste HTML tab!`,
+            isBotBlocked: true
+          },
           { status: 400 }
         );
       }
-      htmlText = await pageRes.text();
-    } catch (err: any) {
-      console.error("Fetch HTML Error:", err);
-      return NextResponse.json(
-        { error: `Could not connect to ${targetUrl.toString()}. Details: ${err.message}` },
-        { status: 400 }
-      );
     }
 
     // Step 2: Parse HTML using Cheerio
@@ -91,8 +117,12 @@ export async function POST(req: NextRequest) {
       const href = $(el).attr("href");
       if (href) {
         try {
-          const absoluteUrl = new URL(href, targetUrl.toString()).toString();
-          stylesheetUrls.push(absoluteUrl);
+          const absoluteUrl = targetUrl 
+            ? new URL(href, targetUrl.toString()).toString()
+            : (href.startsWith("http") ? href : null);
+          if (absoluteUrl) {
+            stylesheetUrls.push(absoluteUrl);
+          }
         } catch (_) {
           // Ignore malformed hrefs
         }
@@ -191,7 +221,7 @@ export async function POST(req: NextRequest) {
 
     // Prepare payload for Gemini API
     const scrapedPayload = {
-      domain: targetUrl.hostname,
+      domain: targetUrl ? targetUrl.hostname : "manual-paste.com",
       title: pageTitle || openGraphTitle,
       description: pageMetaDesc || openGraphDesc,
       stylesheetsCount: stylesheetUrls.length,
@@ -204,7 +234,9 @@ export async function POST(req: NextRequest) {
 
     // Step 5: Call Gemini API to perform synthesis
     const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" }); // Fast and solid
+    const candidateModels = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+    let result: any = null;
+    let lastError: any = null;
 
     const systemPrompt = `You are an expert frontend design analyst. You have been provided with scraped metadata, CSS variables, dominant color styles, font families, and HTML structural outline of a target website.
 
@@ -295,28 +327,53 @@ Your JSON "tokens" output MUST match this exact schema structure:
 
 Do NOT wrap the JSON inside markdown code blocks in your final output (e.g. do not output \`\`\`json ... \`\`\`). Simply return the raw JSON object string.`;
 
-    const userPrompt = `Analyze the design system of the website: ${targetUrl.toString()}.
+    const userPrompt = `Analyze the design system of the website: ${targetUrl ? targetUrl.toString() : "Manually Pasted HTML Document"}.
 Below is the extracted web page information:
 ${JSON.stringify(scrapedPayload, null, 2)}`;
 
-    const result = await model.generateContent({
-      contents: [{ role: "user", parts: [{ text: systemPrompt + "\n\n" + userPrompt }] }],
-      generationConfig: {
-        responseMimeType: "application/json",
-      },
-    });
+    for (const modelName of candidateModels) {
+      try {
+        const model = genAI.getGenerativeModel({ model: modelName });
+        result = await model.generateContent({
+          contents: [{ role: "user", parts: [{ text: systemPrompt + "\n\n" + userPrompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+          },
+        });
+        if (result) break;
+      } catch (err: any) {
+        lastError = err;
+        console.warn(`Model ${modelName} failed or unavailable, trying next candidate...`, err?.message || err);
+      }
+    }
 
-    const responseText = result.response.text();
+    if (!result) {
+      throw lastError || new Error("Failed to generate content from Gemini API.");
+    }
+
+    const rawResponseText = result.response.text();
+    let cleanJsonText = rawResponseText.trim();
+
+    // Remove markdown code fences if present
+    if (cleanJsonText.startsWith("```")) {
+      cleanJsonText = cleanJsonText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+    } else {
+      const firstBrace = cleanJsonText.indexOf("{");
+      const lastBrace = cleanJsonText.lastIndexOf("}");
+      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+        cleanJsonText = cleanJsonText.slice(firstBrace, lastBrace + 1);
+      }
+    }
 
     try {
-      const parsedData = JSON.parse(responseText);
+      const parsedData = JSON.parse(cleanJsonText);
       return NextResponse.json(parsedData);
     } catch (parseError) {
-      console.error("Gemini output was not valid JSON:", responseText, parseError);
+      console.error("Gemini output was not valid JSON:", rawResponseText, parseError);
       return NextResponse.json(
         {
           error: "Failed to parse design specifications from Gemini response.",
-          rawResponse: responseText,
+          rawResponse: rawResponseText,
         },
         { status: 500 }
       );

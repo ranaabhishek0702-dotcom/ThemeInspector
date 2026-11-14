@@ -18,6 +18,7 @@ import {
   Globe,
   RefreshCw,
   ExternalLink,
+  Code,
 } from "lucide-react";
 import styles from "./page.module.css";
 
@@ -92,6 +93,9 @@ interface ScanResult {
 export default function Home() {
   const [url, setUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [activeTab, setActiveTab] = useState<"url" | "paste">("url");
+  const [htmlContent, setHtmlContent] = useState("");
+  const [isBotBlocked, setIsBotBlocked] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -162,10 +166,12 @@ export default function Home() {
   // Handle URL scanning process
   const handleScan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!url.trim()) return;
+    if (activeTab === "url" && !url.trim()) return;
+    if (activeTab === "paste" && !htmlContent.trim()) return;
 
     setIsLoading(true);
     setError(null);
+    setIsBotBlocked(false);
     setResult(null);
     setScanStep(0);
 
@@ -179,10 +185,15 @@ export default function Home() {
     }, 1500);
 
     try {
+      const payload =
+        activeTab === "paste"
+          ? { url: url.trim(), apiKey: apiKey.trim(), htmlContent: htmlContent.trim() }
+          : { url: url.trim(), apiKey: apiKey.trim() };
+
       const response = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, apiKey }),
+        body: JSON.stringify(payload),
       });
 
       const data = await response.json();
@@ -190,6 +201,9 @@ export default function Home() {
       clearInterval(interval);
 
       if (!response.ok) {
+        if (data.isBotBlocked) {
+          setIsBotBlocked(true);
+        }
         throw new Error(data.error || "An unexpected error occurred.");
       }
 
@@ -378,33 +392,106 @@ export default function Home() {
         </section>
       )}
 
-      {/* Search Input Bar */}
+      {/* Search Input Bar & Tabs */}
       <section className={styles.searchWrapper}>
-        <form onSubmit={handleScan} className={styles.searchForm}>
-          <div className={styles.searchField}>
-            <Globe className={styles.searchIcon} size={20} />
-            <input
-              type="text"
-              placeholder="Enter website URL (e.g., example.com)"
-              className={styles.searchInput}
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              disabled={isLoading}
-              required
-            />
-          </div>
-          <button type="submit" className={styles.scanBtn} disabled={isLoading}>
-            {isLoading ? <RefreshCw className={styles.hudLoader} size={16} /> : <Search size={16} />}
-            {isLoading ? "Analyzing..." : "Inspect Site"}
+        <div className={styles.tabs}>
+          <button
+            type="button"
+            className={`${styles.tab} ${activeTab === "url" ? styles.tabActive : ""}`}
+            onClick={() => {
+              setActiveTab("url");
+              setError(null);
+            }}
+          >
+            <Globe size={15} />
+            Scan URL
           </button>
-        </form>
+          <button
+            type="button"
+            className={`${styles.tab} ${activeTab === "paste" ? styles.tabActive : ""}`}
+            onClick={() => {
+              setActiveTab("paste");
+              setError(null);
+            }}
+          >
+            <Code size={15} />
+            Paste HTML
+          </button>
+        </div>
+
+        {activeTab === "url" ? (
+          <form onSubmit={handleScan} className={styles.searchForm}>
+            <div className={styles.searchField}>
+              <Globe className={styles.searchIcon} size={20} />
+              <input
+                type="text"
+                placeholder="Enter website URL (e.g., example.com)"
+                className={styles.searchInput}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                disabled={isLoading}
+                required
+              />
+            </div>
+            <button type="submit" className={styles.scanBtn} disabled={isLoading}>
+              {isLoading ? <RefreshCw className={styles.hudLoader} size={16} /> : <Search size={16} />}
+              {isLoading ? "Analyzing..." : "Inspect Site"}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleScan} className={styles.pasteForm}>
+            <div className={styles.pasteField}>
+              <input
+                type="text"
+                placeholder="Website URL (optional - helps resolve relative links & assets)"
+                className={styles.pasteUrlInput}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                disabled={isLoading}
+              />
+            </div>
+            <div className={styles.pasteField}>
+              <textarea
+                placeholder="Paste website HTML source here (Right-click website -> View Page Source -> Copy All -> Paste here)..."
+                className={styles.pasteTextarea}
+                value={htmlContent}
+                onChange={(e) => setHtmlContent(e.target.value)}
+                disabled={isLoading}
+                required
+              />
+            </div>
+            <button
+              type="submit"
+              className={styles.scanBtn}
+              style={{ alignSelf: "flex-end" }}
+              disabled={isLoading || !htmlContent.trim()}
+            >
+              {isLoading ? <RefreshCw className={styles.hudLoader} size={16} /> : <Sparkles size={16} />}
+              {isLoading ? "Analyzing..." : "Analyze HTML"}
+            </button>
+          </form>
+        )}
       </section>
 
       {/* Error Output */}
       {error && (
         <div className={styles.errorBox}>
           <AlertCircle className={styles.errorIcon} size={20} />
-          <span>{error}</span>
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+            <span>{error}</span>
+            {isBotBlocked && activeTab !== "paste" && (
+              <button
+                type="button"
+                className={styles.fallbackLinkBtn}
+                onClick={() => {
+                  setActiveTab("paste");
+                  setError(null);
+                }}
+              >
+                Switch to "Paste HTML" tab &rarr;
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -612,7 +699,7 @@ export default function Home() {
                 </div>
               </div>
 
-              {result.tokens.spacing?.scale && result.tokens.spacing.scale.length > 0 && (
+              {result.tokens.spacing?.scale && Array.isArray(result.tokens.spacing.scale) && result.tokens.spacing.scale.length > 0 && (
                 <div className={styles.subSection}>
                   <h3 className={styles.subSectionTitle}>Spacing Scales</h3>
                   <div className={styles.spacingList}>
@@ -739,7 +826,7 @@ export default function Home() {
       {/* Footer Info */}
       <footer className={styles.demoInfo}>
         <p>
-          Powered by Gemini 2.5 Flash. Open settings to update API keys.
+          Powered by Gemini AI. Open settings to update API keys.
         </p>
       </footer>
     </div>
